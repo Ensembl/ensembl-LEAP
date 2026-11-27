@@ -93,6 +93,15 @@ class AnnotationParityTests(unittest.TestCase):
         records = rows_to_records(rows, gene_attrs=ga, transcript_attrs=ta)
         return records, records_to_features(records, 'gff3', genes=gene_features_from_rows(rows, ga, 'gff3'))
 
+    def test_leap_run_attribute_is_exported_on_transcripts_only(self):
+        self.model(1)
+        self.insert('attrib_type',attrib_type_id=987,code='LEAP_version')
+        self.insert('transcript_attrib',transcript_id=1,attrib_type_id=987,value='LEAP_20261023')
+        _, features=self.features(chromosome='22')
+        transcript=next(f for f in features if f.feature_type=='transcript')
+        self.assertEqual(transcript.attrs['LEAP_version'],'LEAP_20261023')
+        self.assertTrue(all('LEAP_version' not in f.attrs for f in features if f.feature_type!='transcript'))
+
     def test_historical_current_genes_excluded_with_all(self):
         self.model(1)
         self.model(2, region=20)

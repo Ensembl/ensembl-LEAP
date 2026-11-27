@@ -4,6 +4,7 @@ use Test::More;
 use File::Temp qw(tempfile);
 use Storable qw(dclone);
 use Scalar::Util qw(refaddr);
+use JSON::PP;
 
 my $script = shift or die 'Expected uploader script path';
 open my $input, '<', $script or die $!;
@@ -72,7 +73,7 @@ eval $helpers; die $@ if $@;
     my $t = $_[0]{translation};
     $_[0]{strand} == 1 ? $t->end_Exon->start + $t->end - 1 : $t->start_Exon->end - $t->start + 1;
   }
-  sub get_all_Attributes {my ($self, $code)=@_; [grep {$_->code eq $code} @{$self->{attributes}}]}
+  sub get_all_Attributes {my ($self, $code)=@_; [grep {!defined($code) || $_->code eq $code} @{$self->{attributes}}]}
   sub add_Attributes {my $self=shift; push @{$self->{attributes}}, @_}
   sub new_dissociated_copy {my $new=Storable::dclone($_[0]); $new->{dbID}=undef; $new}
   sub swap_exons {
@@ -128,6 +129,15 @@ subtest 'new candidate extends existing model; farther endpoints retained' => su
   my $plans=plan([$m,$c], {mane=>{start=>80,end=>360}});
   is($plans->[0]{action},'update_canonical_extended');
   is_deeply([$plans->[0]{start},$plans->[0]{end}],[80,370]);
+};
+subtest 'coordinates from GFF strings are serialized as JSON numbers' => sub {
+  for my $strand (1,-1){
+    my $source=model('ordinary',100,350,$strand,'');
+    my $plans=plan([$source],{ordinary=>{start=>'80',end=>'390'}});
+    my %coordinates=map {$_=>$plans->[0]{$_}} qw(start end original_start original_end);
+    is(JSON::PP->new->canonical->encode(\%coordinates),
+       '{"end":390,"original_end":350,"original_start":100,"start":80}');
+  }
 };
 subtest 'canonical own input and two MANE sources coalesce, independent of order' => sub {
   my $plus=model('plus',100,350,1,'MANE_plus_clinical');
@@ -187,11 +197,13 @@ subtest 'genomic structure independent of slice offset' => sub {
 # Bind the real process_gene routine to local mock services and edit objects.
 my (%transcripts_to_update,%transcript_coords,%new_gene_coords,%gene_update_plans);
 my ($otter_dba,$dataset_name,$assembly_version,$write)=(undef,'test','GRCh38',1);
+my $leap_version = 'LEAP_test_run';
 my $leap_5_att=MockAttribute->new('LEAP_5');
 my $leap_3_att=MockAttribute->new('LEAP_3');
 my $canon_ext_att=MockAttribute->new('Ensembl_canonical_extended');
 our ($test_region,$write_count);
 my ($edits,$edits_path)=tempfile();
+my ($plans_output,$plans_path)=tempfile();
 open ED,'>', $edits_path or die $!;
 my ($process)=$text =~ /(sub process_gene \{.*?)(?=\n#Given a region)/s;
 eval $process; die $@ if $@;
@@ -341,6 +353,55 @@ subtest 'post-upload check detects changed or missing canonical and altered MANE
   @bad=leap_check_uploaded_gene($gene,$plans);
   ok(grep({$_->[1] =~ /wrongly_updated_or_missing/} @bad));
   ok(grep({$_->[1] =~ /ERROR_planned_upload_mismatch/} @bad));
+};
+{
+  package MockTypeDB;
+  sub dbc {$_[0]}
+  sub prepare {my ($self,$sql)=@_;$self->{sql}=$sql;bless {db=>$self,position=>0},'MockTypeStatement'}
+  package MockTypeStatement;
+  sub execute {$_[0]{db}{code}=$_[1]}
+  sub fetchrow_hashref {my ($self)=@_;$self->{db}{rows}[$self->{position}++]}
+  sub finish {1}
+}
+subtest 'attribute registration check is read-only and requires the correct code and name' => sub {
+  for my $rows ([],[{attrib_type_id=>99,code=>'leap_version',name=>'Run'}],
+                [{attrib_type_id=>99,code=>'LEAP_version',name=>''}]){
+    my $db=bless {rows=>$rows},'MockTypeDB';
+    eval {leap_require_version_attribute($db)};
+    like($@,qr/Missing or conflicting/);
+    like($db->{sql},qr/^SELECT /);
+  }
+  my $db=bless {rows=>[{attrib_type_id=>999,code=>'LEAP_version',name=>'LEAP run identifier'}]},'MockTypeDB';
+  eval {leap_require_version_attribute($db)};
+  is($@,'','dynamic attrib_type ID accepted');
+  is($db->{code},'LEAP_version');
+};
+subtest 'LEAP run attributes are version-specific and do not alter MANE sources' => sub {
+  for my $strand (1,-1){
+    my $mane=model('mane',100,350,$strand,'MANE_select');
+    my $canonical=model('canon',90,370,$strand,'Ensembl_canonical_extended');
+    $canonical->add_Attributes(MockAttribute->new('LEAP_old','LEAP_version'));
+    my $historical=Storable::dclone($canonical);
+    my $gene=MockGene->new($mane,$canonical);
+    edit($gene,{mane=>{start=>80,end=>390}});
+    is_deeply([map {$_->value} @{$canonical->get_all_Attributes('LEAP_version')}],['LEAP_test_run']);
+    is_deeply([map {$_->value} @{$historical->get_all_Attributes('LEAP_version')}],['LEAP_old'],'older version retained');
+    is(scalar @{$mane->get_all_Attributes('LEAP_version')},0,'MANE original not stamped');
+    leap_set_run_attribute($canonical,'LEAP_test_run');
+    is(scalar @{$canonical->get_all_Attributes('LEAP_version')},1,'repeated value not duplicated');
+    ok(leap_is_canonical_extended($canonical),'unrelated canonical remark preserved');
+  }
+  my $mane=model('mane',100,350,1,'MANE_select');
+  my $canonical=model('canon',70,400,1,'Ensembl_canonical_extended');
+  $canonical->add_Attributes(MockAttribute->new('LEAP_old','LEAP_version'));
+  edit(MockGene->new($mane,$canonical),{mane=>{start=>80,end=>390}});
+  is_deeply([map {$_->value} @{$canonical->get_all_Attributes('LEAP_version')}],['LEAP_old'],'already-covered model not restamped');
+  my $copy_source=model('source',100,350,1,'MANE_select');
+  my $gene=MockGene->new($copy_source);
+  edit($gene,{source=>{start=>80,end=>390}});
+  my ($copy)=grep {$_->stable_id ne 'source'} @{$gene->get_all_Transcripts};
+  is_deeply([map {$_->value} @{$copy->get_all_Attributes('LEAP_version')}],['LEAP_test_run'],'new copy receives run');
+  is(scalar @{$copy_source->get_all_Attributes('LEAP_version')},0,'source still has no run stamp');
 };
 close ED;
 unlink $edits_path;

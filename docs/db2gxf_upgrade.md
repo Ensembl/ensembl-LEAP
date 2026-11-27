@@ -20,6 +20,11 @@ selection, sequence reconstruction, feature coordinates and ordering follow the
 pinned exporter. Live CLI/task diagnostics suppress driver messages that might
 contain connection values.
 
+Dedicated `LEAP_version` transcript attributes are also exported on transcript
+rows for upload round-trip validation. They identify the LEAP run that generated
+that stored extended transcript version. No field is added when the attribute is
+absent, and gene/child feature metadata is unaffected.
+
 ## Migration
 
 Copy `examples/db_secrets.example.json` to a private location, fill in the same

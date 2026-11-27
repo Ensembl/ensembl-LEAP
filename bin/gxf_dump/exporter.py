@@ -1072,6 +1072,10 @@ def records_to_features(records: list[TranscriptRecord], fmt: str, mane_map: dic
             tx_extra.update({"ID": record.transcript_id, "Parent": record.gene_id})
         if record.tags:
             tx_extra["tag"] = ",".join(record.tags)
+        leap_versions = sorted({str(value) for code, value in record.transcript_attributes
+                                if code == 'LEAP_version' and value not in (None, '')})
+        if leap_versions:
+            tx_extra['LEAP_version'] = ','.join(leap_versions)
         if record.protein_id:
             tx_extra["protein_id"] = record.protein_id
         if record.transcript_stable_id in mane_map:

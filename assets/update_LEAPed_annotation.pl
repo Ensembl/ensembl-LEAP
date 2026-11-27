@@ -6,7 +6,7 @@
 
 =head1 SYNOPSIS
 
-  perl update_LEAPed_annotation.pl -in <FILE> -dataset <DSNAME> -out <OUTFILE> <OPTIONS>
+  perl update_LEAPed_annotation.pl -in <FILE> (-dataset <DSNAME> | -db_secrets <JSON>) -leap_version <RUN> -out <OUTFILE> <OPTIONS>
 
 =head1 DESCRIPTION
 
@@ -21,14 +21,22 @@
   or makes a copy if no matching model exists. The original MANE model is preserved.
   Multiple matching existing models are an error requiring review.
 
-  The output is a set of three files:
+  Exon predecessor comparisons are automatically restricted to the same reference
+  sequence, assembly and strand. Otter still performs normal exon sharing,
+  stable-ID allocation, versioning and history storage.
+
+  The output reports are:
   - <OUTFILE>_input_check.txt
   - <OUTFILE>_edits.log
   - <OUTFILE>_postedit_check.txt
+  - <OUTFILE>_plans.jsonl
 
 =head1 OPTIONS
 
   -dataset          Species name in Otter as configured in the server_config/species.dat file
+  -db_secrets       Connection JSON instead of an Otter dataset (also --db-secrets)
+  -dna_db_secrets   Optional separate DNA connection JSON; requires -db_secrets
+  -leap_version     Required LEAP run identifier, e.g. LEAP_20261023
   -in               Input GFF file
   -out              Output file
   -chr              Only process data on this chromosome
@@ -45,6 +53,8 @@
 use strict;
 use warnings;
 use Getopt::Long;
+use JSON::PP;
+use IO::Uncompress::Gunzip qw($GunzipError);
 use Bio::Otter::Lace::Defaults;
 use Bio::Otter::Server::Config;
 use Bio::Vega::Exon;
@@ -53,6 +63,9 @@ use Try::Tiny;
 use Bio::Otter::ServerAction::Script::Region;
 use Bio::Otter::Server::Support::Local;
 use List::Util qw[min max];
+use FindBin qw($RealBin);
+use lib "$RealBin/upload_support";
+use LeapExonLocationGuard;
 $| = 1;
 
 my $infile;
@@ -62,10 +75,16 @@ my $only_chr;
 my $outfile;
 my $dry_run;
 my $write;
+my $db_secrets;
+my $dna_db_secrets;
+my $leap_version;
 
 &GetOptions(
             'in=s'            => \$infile,
             'dataset=s'       => \$dataset_name,
+            'db_secrets|db-secrets=s' => \$db_secrets,
+            'dna_db_secrets|dna-db-secrets=s' => \$dna_db_secrets,
+            'leap_version|leap-version=s' => \$leap_version,
             'author=s'        => \$author_name,
             'chr=s'           => \$only_chr,
             'out=s'           => \$outfile,
@@ -73,9 +92,13 @@ my $write;
             'write!'          => \$write,
             );
 
-unless ($infile and $dataset_name){
-  die "You must provide an input file and a dataset name!\n";
+unless ($infile and ($dataset_name || $db_secrets)){
+  die "Provide -in and either -dataset or -db_secrets.\n";
 }
+die "Use either -dataset or -db_secrets, not both.\n" if $dataset_name && $db_secrets;
+die "-dna_db_secrets requires -db_secrets.\n" if $dna_db_secrets && !$db_secrets;
+die "Provide -leap_version with a run identifier such as LEAP_20261023 (1-255 letters, numbers, underscore, dot, colon or hyphen).\n"
+  unless defined($leap_version) && $leap_version =~ /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$/;
 
 if (!$dry_run and !$write){
   print "\nNeither -dry_run nor -write flags have been set.\nThis will be a dry run.\n\n";
@@ -91,6 +114,26 @@ unless ($outfile){
   $outfile = join("_", $y+1900, map {sprintf("%02d", $_)} ($mo, $d, $h, $m, $s));
 }
 
+# JSON mode supplies the same Vega adaptor that an Otter dataset constructs.
+# All region reads, locks, authorship, stable IDs and writes still use Otter.
+my $otter_dba;
+if ($db_secrets){
+  my $connection = leap_load_connection($db_secrets);
+  my $dna_connection = $dna_db_secrets ? leap_load_connection($dna_db_secrets) : undef;
+  leap_install_connection_redaction($connection, $dna_connection);
+  $otter_dba = leap_json_adaptor($connection, $dna_connection);
+  $dataset_name = 'LEAP_JSON'; # Local region parameter only; no configured dataset lookup.
+}
+else {
+  my $dataset = Bio::Otter::Server::Config->SpeciesDat->dataset($dataset_name);
+  $otter_dba = $dataset->otter_dba or die "Can't get Otter database adaptor.\n";
+}
+my $ga = $otter_dba->get_GeneAdaptor();
+my $ta = $otter_dba->get_TranscriptAdaptor();
+my $csa = $otter_dba->get_CoordSystemAdaptor();
+my $assembly_version = $csa->fetch_by_rank(1)->version;
+leap_require_version_attribute($otter_dba);
+
 #Create attribute objects
 my $leap_5_att = Bio::EnsEMBL::Attribute->new(-code => 'remark', -value => 'LEAP_5');
 my $leap_3_att = Bio::EnsEMBL::Attribute->new(-code => 'remark', -value => 'LEAP_3');
@@ -103,16 +146,23 @@ print "Reading input GFF3 file... ";
 my %transcript_coords;
 my %exon_coords;
 my %leap_tags;
+my $input;
 if ($infile =~ /\.gz$/){
-  open (IN, "zcat $infile | ") or die "Can't open input file $infile: $!";
+  $input = IO::Uncompress::Gunzip->new($infile) or die "Cannot read gzipped input GFF3.\n";
 }
 else{
-  open (IN, "cat $infile | ") or die "Can't open input file $infile: $!";
+  open ($input, '<', $infile) or die "Cannot read input GFF3.\n";
 }
-while (<IN>){
+while (<$input>){
+  last if /^##FASTA/;
+  next if /^\s*$/;
   next if /^#/;
   chomp;
   my @cols = split(/\t/);
+  die "Malformed GFF3 record at input line $.: expected nine columns.\n" unless @cols == 9;
+  next unless $cols[2] eq 'transcript' || $cols[2] eq 'exon';
+  die "Invalid GFF3 coordinates or strand at input line $.\n"
+    unless $cols[3] =~ /^\d+$/ && $cols[4] =~ /^\d+$/ && $cols[3] >= 1 && $cols[4] >= $cols[3] && $cols[6] =~ /^[+-]$/;
   my $chr = $cols[0];
   $chr =~ s/^chr//;
   if ($only_chr){
@@ -125,47 +175,43 @@ while (<IN>){
   my ($start, $end, $strand) = @cols[3,4,6];
   my $transcript_id;
   my $exon_number;
+  my $record_leap_tags = '';
   foreach my $att (@atts){
     my ($field, $value) = split(/=/, $att);
     if ($field eq "transcript_id"){
       $transcript_id = $value;
-      $transcript_id =~ s/\.\d+//; #remove version
+      $transcript_id =~ s/\.\d+$//; # Otter assigns the new version during persistence.
     }
     elsif ($field eq "leap_tag"){
-      for (split(/,/, $value)){
-        if ($_ =~ /^LEAP_(5|3)$/){
-          $leap_tags{$_}{$transcript_id} = 1;
-        }
-      }
+      $record_leap_tags = $value;
     }
     elsif ($field eq "exon_number"){
       $exon_number = $value;
     }
   }
+  die "Missing transcript_id at input line $.\n" unless defined $transcript_id && length $transcript_id;
   next if $transcript_id =~ /^OTT/; #skip OTT transcripts
+  foreach my $tag (split(/,/, $record_leap_tags)){
+    $leap_tags{$tag}{$transcript_id} = 1 if $tag =~ /^LEAP_(5|3)$/;
+  }
   if ($cols[2] eq "transcript"){
+    die "Duplicate transcript record: $transcript_id\n" if exists $transcript_coords{$transcript_id};
     $transcript_coords{$transcript_id}{'chr'} = $chr;
     $transcript_coords{$transcript_id}{'start'} = $start;
     $transcript_coords{$transcript_id}{'end'} = $end;
     $transcript_coords{$transcript_id}{'strand'} = $strand;
   }
   elsif ($cols[2] eq "exon"){
+    die "Missing, invalid or duplicate exon_number for $transcript_id\n"
+      unless defined($exon_number) && $exon_number =~ /^[1-9]\d*$/ && !exists($exon_coords{$transcript_id}{$exon_number});
     $exon_coords{$transcript_id}{$exon_number}{'start'} = $start;
     $exon_coords{$transcript_id}{$exon_number}{'end'} = $end;
   }
 }
-close (IN);
+close ($input);
 
 print "DONE\n";
 
-
-#Connect to the havana database
-my $dataset = Bio::Otter::Server::Config->SpeciesDat->dataset($dataset_name);
-my $otter_dba = $dataset->otter_dba or die "can't get db adaptor\n";
-my $ga = $otter_dba->get_GeneAdaptor();
-my $ta = $otter_dba->get_TranscriptAdaptor();
-my $csa = $otter_dba->get_CoordSystemAdaptor();
-my $assembly_version = $csa->fetch_by_rank(1)->version;
 
 #Check that the coordinates updates are consistent
 print "Checking consistency of coordinate updates... ";
@@ -281,6 +327,7 @@ print "DONE\n";
 
 #Go on to edit the annotation
 open (ED, ">".$outfile."_edits.log") or die "Can't open file ".$outfile."_edits.log:$!";
+open (my $plans_output, '>', $outfile.'_plans.jsonl') or die "Cannot write upload plans.\n";
 if ($write){
   print "Updating the gene annotation ... ";
   open (PEC, ">".$outfile."_postedit_check.txt") or die "Can't open file ".$outfile."_postedit_check.txt:$!";
@@ -293,6 +340,7 @@ else{
 #Loop over list of genes to be altered
 #Log file: <OUTFILE>_edits.log
 my %gene_update_plans;
+my $upload_errors = 0;
 foreach my $gene_id (sort keys %genes_to_update){
   print ED "\n#######\n\nUpdating gene $gene_id ...\n";
   my $gene = $ga->fetch_by_stable_id($gene_id);
@@ -307,6 +355,7 @@ foreach my $gene_id (sort keys %genes_to_update){
   }
   else{
     print ED "\nRESULT: gene ".$gene->stable_id." could not be unlocked\n";
+    $upload_errors++ if $write;
   }
 
 
@@ -318,6 +367,7 @@ foreach my $gene_id (sort keys %genes_to_update){
     # individual input row. Also verify that original MANE structures stayed fixed.
     foreach my $finding (leap_check_uploaded_gene($updated_gene, $gene_update_plans{$gene_id} || [])){
       print PEC join("\t", $gene_id, @$finding)."\n";
+      $upload_errors++ if $finding->[1] =~ /ERROR_|wrongly_updated_or_missing/;
     }
   }
 }
@@ -326,6 +376,9 @@ print "DONE\n";
 if ($write){
   close (PEC);
 }
+close ($plans_output);
+close (ED);
+die "Upload finished with $upload_errors write/post-upload error(s); review retained reports.\n" if $upload_errors;
 
 #############
 
@@ -357,6 +410,15 @@ sub process_gene {
     # copies and a later input row undoing a reused model's farther endpoints.
     my $plans = leap_plan_updates($db_gene, \%transcripts_to_update, \%transcript_coords);
     $gene_update_plans{$gene->stable_id} = $plans;
+    foreach my $plan (@$plans){
+      $plan->{'leap_version'} = $plan->{'action'} eq 'already_covered' ? undef : $leap_version;
+      $plan->{'previous_leap_versions'} = [sort map {$_->value} @{$plan->{'transcript'}->get_all_Attributes('LEAP_version')}];
+      my %record = map {$_ => $plan->{$_}} qw(action target_id start end original_start original_end source_ids canonical leap_version previous_leap_versions);
+      $record{'gene_id'} = $db_gene->stable_id;
+      $record{'chromosome'} = $db_gene->seq_region_name;
+      $record{'mane_source_ids'} = [map {$_->{'id'}} @{$plan->{'mane_sources'}}];
+      print {$plans_output} JSON::PP->new->canonical->encode(\%record)."\n";
+    }
 
     #Edit transcripts
     my $changed_transcript = 0; #Flag indicates if at least one transcript was modified
@@ -606,6 +668,8 @@ sub process_gene {
         @{$attribs} = grep {$_->code ne "name"} @{$attribs};
         $db_tr->add_Attributes(Bio::EnsEMBL::Attribute->new(-code => 'name', -value => $new_transcript_name));
       }
+      leap_set_run_attribute($db_tr, $leap_version);
+      print ED "LEAP_version: $leap_version\n";
     }
 
     #Write region
@@ -737,10 +801,99 @@ sub find_matching_exon_in_mane_transcript {
 }
 
 
+# BEGIN JSON_CONNECTION_HELPERS
+use B ();
+sub leap_connection_string {
+  my ($value) = @_;
+  return defined($value) && !ref($value) && (B::svref_2object(\$value)->FLAGS & B::SVp_POK());
+}
+
+sub leap_load_connection {
+  my ($path) = @_;
+  open my $handle, '<', $path or die "Cannot read database secrets JSON.\n";
+  my $raw = do {local $/; <$handle>};
+  close $handle;
+  my $value = eval {JSON::PP::decode_json($raw)};
+  die "Invalid database secrets JSON; expected a JSON object.\n" if $@ || ref($value) ne 'HASH';
+  foreach my $key (qw(host user)){
+    die "Database secrets require a nonempty $key string.\n"
+      if !leap_connection_string($value->{$key}) || $value->{$key} !~ /\S/;
+  }
+  foreach my $key (qw(database dbname password pass)){
+    die "Database secrets require string connection fields.\n"
+      if exists($value->{$key}) && !leap_connection_string($value->{$key});
+  }
+  foreach my $pair (['database','dbname'], ['password','pass']){
+    my ($first, $second) = @$pair;
+    die "Database secrets have conflicting $first/$second values.\n"
+      if exists($value->{$first}) && exists($value->{$second})
+      && (!defined($value->{$first}) || !defined($value->{$second}) || ref($value->{$first}) || ref($value->{$second})
+          || $value->{$first} ne $value->{$second});
+  }
+  my $database = exists($value->{'database'}) ? $value->{'database'} : $value->{'dbname'};
+  my $password = exists($value->{'password'}) ? $value->{'password'} : exists($value->{'pass'}) ? $value->{'pass'} : '';
+  die "Database secrets require database or dbname.\n" if !defined($database) || ref($database) || $database !~ /\S/;
+  die "Database secrets require a string password/pass.\n" if !defined($password) || ref($password);
+  my $port = $value->{'port'};
+  die "Database secrets require port 1..65535.\n" if !defined($port) || ref($port) || $port !~ /^\d+$/ || $port < 1 || $port > 65535;
+  die "Database secrets require mysql dialect.\n" if exists($value->{'dialect'}) && (!defined($value->{'dialect'}) || ref($value->{'dialect'}) || $value->{'dialect'} ne 'mysql');
+  return {host=>$value->{'host'}, user=>$value->{'user'}, port=>0+$port, database=>$database, password=>$password};
+}
+
+sub leap_redact_connection_text {
+  my ($text, @connections) = @_;
+  my @values = sort {length($b) <=> length($a)} grep {defined($_) && length($_)}
+    map {values %$_} grep {defined($_)} @connections;
+  foreach my $value (@values){ $text =~ s/\Q$value\E/<redacted>/gi; }
+  return $text;
+}
+
+sub leap_install_connection_redaction {
+  my @connections = @_;
+  $SIG{'__WARN__'} = sub {local $SIG{'__WARN__'}; warn leap_redact_connection_text($_[0], @connections);};
+  $SIG{'__DIE__'} = sub {local $SIG{'__DIE__'}; die leap_redact_connection_text($_[0], @connections);};
+}
+
+sub leap_json_adaptor {
+  my ($connection, $dna) = @_;
+  require Bio::Vega::DBSQL::DBAdaptor;
+  my @args = (-host=>$connection->{'host'}, -port=>$connection->{'port'}, -user=>$connection->{'user'},
+              -pass=>$connection->{'password'}, -dbname=>$connection->{'database'}, -group=>'otter', -species=>'LEAP_JSON');
+  my $adaptor = Bio::Vega::DBSQL::DBAdaptor->new(@args);
+  if ($dna){
+    require Bio::EnsEMBL::DBSQL::DBAdaptor;
+    my $dna_adaptor = Bio::EnsEMBL::DBSQL::DBAdaptor->new(
+      -host=>$dna->{'host'}, -port=>$dna->{'port'}, -user=>$dna->{'user'}, -pass=>$dna->{'password'},
+      -dbname=>$dna->{'database'}, -group=>'dnadb', -species=>'LEAP_JSON');
+    $adaptor->dnadb($dna_adaptor);
+  }
+  return $adaptor;
+}
+# END JSON_CONNECTION_HELPERS
+
 # BEGIN CANONICAL_EXTENDED_HELPERS
 # These helpers use only core Perl and transcript objects. They are also tested
 # independently of the Otter installation, without connecting to a database.
 use Scalar::Util qw(refaddr);
+
+sub leap_require_version_attribute {
+  my ($dba) = @_;
+  my $statement = $dba->dbc->prepare('SELECT attrib_type_id, code, name FROM attrib_type WHERE code = ?');
+  $statement->execute('LEAP_version');
+  my @definitions;
+  while (my $row = $statement->fetchrow_hashref){ push @definitions, $row; }
+  $statement->finish;
+  die "Missing or conflicting attrib_type code LEAP_version; apply tools/database/register_leap_version.sql to the selected database first.\n"
+    unless @definitions == 1 && $definitions[0]{'code'} eq 'LEAP_version'
+      && defined($definitions[0]{'name'}) && $definitions[0]{'name'} =~ /\S/;
+}
+
+sub leap_set_run_attribute {
+  my ($transcript, $version) = @_;
+  my @attributes = @{$transcript->get_all_Attributes};
+  $transcript->{'attributes'} = [grep {$_->code ne 'LEAP_version'} @attributes];
+  $transcript->add_Attributes(Bio::EnsEMBL::Attribute->new(-code => 'LEAP_version', -value => $version));
+}
 
 sub leap_mane_remark {
   my ($transcript) = @_;
@@ -832,12 +985,16 @@ sub leap_plan_updates {
     push @{$plan->{'source_ids'}}, $source_id;
     if ($mane){
       push @{$plan->{'mane_sources'}}, {id => $source_id, remark => $mane, structure => $structure,
-        start => $source->seq_region_start, end => $source->seq_region_end};
+        start => $source->seq_region_start, end => $source->seq_region_end,
+        leap_versions => [sort map {$_->value} @{$source->get_all_Attributes('LEAP_version')}]};
     }
   }
   my @result;
   foreach my $key (sort keys %plans){
     my $plan = $plans{$key};
+    # GFF fields arrive as strings. Emit numeric JSON coordinates consistently
+    # for both selected extensions and unchanged database endpoints.
+    $plan->{$_} = 0 + $plan->{$_} for qw(start end original_start original_end);
     $plan->{'action'} = $plan->{'new_copy'} ? 'create_canonical_extended'
       : ($plan->{'start'} == $plan->{'original_start'} && $plan->{'end'} == $plan->{'original_end'})
       ? 'already_covered' : $plan->{'canonical'} ? 'update_canonical_extended' : 'update_transcript';
@@ -857,7 +1014,8 @@ sub leap_check_uploaded_gene {
       my $unchanged = $original && $original->seq_region_start == $mane->{'start'}
         && $original->seq_region_end == $mane->{'end'}
         && leap_structure_key($original) eq $mane->{'structure'}
-        && leap_mane_remark($original) eq $mane->{'remark'};
+        && leap_mane_remark($original) eq $mane->{'remark'}
+        && join("\0", sort map {$_->value} @{$original->get_all_Attributes('LEAP_version')}) eq join("\0", @{$mane->{'leap_versions'} || []});
       push @findings, [$mane->{'id'}, $mane->{'remark'}.($unchanged ? '_not_updated' : '_wrongly_updated_or_missing')];
     }
     my @targets = $plan->{'new_copy'}
@@ -869,6 +1027,22 @@ sub leap_check_uploaded_gene {
       && $targets[0]->seq_region_end == $plan->{'end'}
       && leap_structure_key($targets[0]) eq $plan->{'structure'}
       && (!$plan->{'canonical'} || (leap_is_canonical_extended($targets[0]) && !leap_mane_remark($targets[0])));
+    if (@targets == 1){
+      my %remarks = map {$_->value => 1} @{$targets[0]->get_all_Attributes('remark')};
+      foreach my $end (['start', 'original_start', $targets[0]->strand == 1 ? 'LEAP_5' : 'LEAP_3'],
+                      ['end', 'original_end', $targets[0]->strand == 1 ? 'LEAP_3' : 'LEAP_5']){
+        if ($plan->{$end->[0]} != $plan->{$end->[1]} && !$remarks{$end->[2]}){
+          $ok = 0;
+        }
+      }
+      my @versions = sort map {$_->value} @{$targets[0]->get_all_Attributes('LEAP_version')};
+      if (defined $plan->{'leap_version'}){
+        $ok = 0 unless @versions == 1 && $versions[0] eq $plan->{'leap_version'};
+      }
+      elsif (exists $plan->{'previous_leap_versions'}){
+        $ok = 0 unless join("\0", @versions) eq join("\0", @{$plan->{'previous_leap_versions'}});
+      }
+    }
     push @findings, [@targets == 1 ? $targets[0]->stable_id : $plan->{'target_id'},
       ($ok ? 'planned_endpoints_and_structure_match' : 'ERROR_planned_upload_mismatch').
       ',action='.$plan->{'action'}.',sources='.join('+', @{$plan->{'source_ids'}})];

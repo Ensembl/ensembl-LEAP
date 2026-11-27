@@ -27,6 +27,10 @@ db_secrets.*.json
 *.db_secrets.json
 !examples/db_secrets.example.json
 
+# Python bytecode is generated locally, including maintenance/test imports.
+__pycache__/
+*.py[cod]
+
 # Small checked-in datacheck fixtures are source files, not generated run data.
 !tests/data/
 !tests/data/**

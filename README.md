@@ -361,7 +361,11 @@ Recommendation mode keeps every MANE Select/Plus Clinical member. Otherwise it p
 
 Run focused tests with `python3 -m unittest discover -s tests -p 'test_*duplicate*.py'`.
 
-The standalone [annotation uploader](assets/update_LEAPed_annotation.pl) now reuses matching database models tagged `Ensembl_canonical_extended` when processing MANE extensions. An existing model already covering the requested ends is left intact; a shorter matching model is extended in place, keeping the farther endpoint at each end. The uploader creates a copy only when no matching canonical extended model exists. See [uploading LEAP annotations](docs/uploading_leap_annotations.md) for matching rules, dry-run usage and test limitations. Uploading remains separate from the pipeline and datachecks.
+The standalone [annotation uploader](assets/update_LEAPed_annotation.pl) reuses matching canonical extended models for MANE extensions and preserves original MANE models. It supports a configured Otter dataset or connection JSON. Uploading remains separate from Nextflow and its datachecks.
+
+Reusable [database maintenance tools](docs/database_maintenance.md) live under `tools/database`: `run_leap_database_upload.py` runs and validates uploads per chromosome, `register_leap_version.py` registers run provenance, `backfill_leap_provenance.py` reports or applies a supplied legacy run label, and `replay_gene.py` inspects or explicitly rolls back/replays a selected gene against a reference backup. Dry run is the default. Examples use editable settings, with no deployment-specific database or gene assumptions.
+
+The regular uploader automatically loads `assets/upload_support/LeapExonLocationGuard.pm`, restricting exon predecessors to the same reference sequence, assembly and strand. Otter retains its normal exon sharing, versioning and history behaviour. Keep that module alongside the uploader when deploying. See [upload instructions](docs/uploading_leap_annotations.md) and the [server launcher](examples/run_leap_database_upload.sbatch).
 
 ## Complete transcript preservation datacheck
 
