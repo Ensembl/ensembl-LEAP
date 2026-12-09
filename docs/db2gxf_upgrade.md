@@ -92,6 +92,77 @@ python3 bin/gxf_dump.py --db-secrets /private/path/db_secrets.json \
   --chromosome 21 --vega --format gff3 --output modern_chr21_with_mane.gff3
 ```
 
+## Standalone Slurm export and merge
+
+Use [the editable export launcher](../examples/export_database_slurm.sh) to export
+one chromosome per Slurm array task, then combine them into one GFF3. Edit the
+paths, chromosome list and resource settings at the top, activate the Python
+environment, and run it **with bash on the submission host**:
+
+```bash
+bash examples/export_database_slurm.sh
+```
+
+The launcher submits jobs itself; do not submit the launcher with `sbatch`.
+The example selects human chromosomes 1–22, X and Y, running at most four exports
+concurrently. For another species, edit `CHROMOSOMES` to match its exact database
+names. For a small trial use `CHROMOSOMES=(21 22)`.
+
+Alternatively, submit directly:
+
+```bash
+python3 tools/database/export_annotation_slurm.py submit \
+  --db-secrets /private/path/db_secrets.json \
+  --output-dir /shared/exports/havana_export_20261209 \
+  --chromosomes {1..22} X Y --max-concurrent 4 \
+  --mem 16G --time 24:00:00
+```
+
+Optional `--partition`, `--account`, `--cpus` and `--python` settings apply to the
+jobs. The checkout, Python environment, secrets JSON and output directory must
+be accessible on every compute node. Slurm inherits the submission environment.
+Requirements are the same as the exporter above; no Otter environment is needed.
+The connection file is referenced by path, not copied into the output; credential
+values are not embedded in job commands or manifests. Export uses versioned IDs
+and `--vega`, with the exporter's normal artifact exclusions. `--no-vega` omits
+the VEGA filter. This exports the database annotation directly; it does not apply
+LEAP's additional readthrough/OTT preprocessing.
+
+The output directory must be new. It contains:
+
+- `annotation.gff3`: the final merged annotation.
+- `chromosomes/0001.gff3`, etc.: individual exports in the supplied chromosome order.
+- `manifest.json`: the ordered chromosome list and export settings.
+- `jobs.json`: the export-array and merge job IDs.
+- `logs/`: separate standard-output/error files for each task and the merge.
+- `chromosomes/*.done.json` and `merge_summary.json`: completion records, input
+  checksums and per-chromosome feature/transcript counts.
+
+The merge depends on `afterok` for the entire array. A failed export prevents the
+merge from running, and an invalid dependency cancels the dependent merge job.
+The merge also checks completion records, chromosome scope, GFF3 syntax and
+checksums before publishing. Header-only exports for known empty chromosomes are
+accepted. It writes one GFF3 version header and preserves sequence-region headers,
+record multiplicity, and each chromosome's gene/transcript/exon traversal order;
+it does not coordinate-sort, deduplicate or otherwise repair the annotation.
+Failed tasks leave no successful completion marker or final partial GFF3.
+Existing partition and merged outputs are not overwritten.
+
+Use a stable database or backup while exporting: independent chromosome jobs do
+not share a single database snapshot. Monitor the recorded job IDs with `squeue`.
+If only merge submission failed, completed exports remain usable; run the merge
+manually after every array task succeeds:
+
+```bash
+python3 tools/database/export_annotation_slurm.py merge \
+  --manifest /shared/exports/havana_export_20261209/manifest.json
+```
+
+For failed exports, inspect their logs and submit a fresh output directory after
+resolving the error. No command in this export workflow modifies the database.
+
+## Additional export validation
+
 Live readthrough/blacklist queries and whole-model filtering were also checked.
 Both chromosome 21 exports produce the same 158,059 retained records, in the same
 order apart from tags; the queries identify eight readthrough genes and 36

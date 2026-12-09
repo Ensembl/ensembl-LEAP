@@ -10,6 +10,9 @@ dependencies and, for upload/replay, the configured Otter Perl environment.
 - `replay_gene.py`: inspect, restore and replay a selected gene against a backup,
   or recheck a saved apply without uploading again.
 - `check_uploaded_leap_annotation.py`: standalone saved-export comparison.
+- `export_annotation_slurm.py`: chromosome export array and dependent GFF3 merge;
+  see the editable [Slurm export launcher](../../examples/export_database_slurm.sh)
+  and [export instructions](../../docs/db2gxf_upgrade.md#standalone-slurm-export-and-merge).
 
 All default to read-only behaviour. Writes need explicit modes. Keep populated
 connection files, dumps and run reports outside the public repository.
